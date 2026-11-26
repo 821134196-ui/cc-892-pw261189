@@ -1,0 +1,12 @@
+{
+  "name": "tombstone-ops-console",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "分布式键值存储的墓碑 / 离线节点操作台：演示删除、未确认墓碑的安全回收与归队读取",
+  "scripts": {
+    "start": "node serve.mjs",
+    "test": "node --test 'test/*.test.js'",
+    "test:ui": "node test/ui.test.mjs"
+  }
+}

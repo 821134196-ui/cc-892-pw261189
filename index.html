@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>墓碑操作台 · 节点离线与删除安全</title>
+<meta name="description" content="分布式键值存储模拟器：带版本的墓碑、离线副本、缺项与旧值的修复，以及必须先确认再回收的规则。" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a1a19'/%3E%3Cpath d='M10 25V14a6 6 0 0 1 12 0v11z' fill='none' stroke='%23eb6834' stroke-width='2.4'/%3E%3Cpath d='M16 12.5v6M13.5 15h5' stroke='%23eb6834' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="./assets/console.css" />
+</head>
+<body>
+<div class="shell">
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <rect x="2.5" y="4" width="19" height="6.2" rx="2" />
+          <rect x="2.5" y="13.8" width="19" height="6.2" rx="2" />
+          <path d="M6.4 7.1h.01M6.4 16.9h.01" />
+        </svg>
+      </div>
+      <div>
+        <h1>墓碑操作台</h1>
+        <p class="tagline">五个副本、三个副本一份键。演示节点离线时删除会发生什么，以及为什么墓碑只能按“副本已确认”回收，而不能按时间回收。</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="clock" id="clock" role="status" aria-live="off">
+        <span class="dot" aria-hidden="true"></span>
+        <span>模拟时钟</span>
+        <strong id="clock-value">00:00</strong>
+      </div>
+      <button class="btn" id="btn-tick" type="button" title="推进 5 秒模拟时间">＋5s</button>
+      <button class="btn" id="btn-pause" type="button" aria-pressed="false">暂停</button>
+      <button class="btn btn-ghost" id="btn-reset" type="button" title="重建集群并重置场景">重置</button>
+    </div>
+  </header>
+
+  <div class="controlbar" role="toolbar" aria-label="模拟控制">
+    <div class="segmented" role="group" aria-label="时间速度">
+      <button type="button" data-speed="0" aria-pressed="false">静止</button>
+      <button type="button" data-speed="1" aria-pressed="true">1×</button>
+      <button type="button" data-speed="4" aria-pressed="false">4×</button>
+    </div>
+    <span class="hint">模拟时间每 <span id="tick-ms">250</span>ms 走 1 秒 · 保留期 <span id="retention-label">20s</span></span>
+    <span class="grow"></span>
+    <button class="btn btn-primary" id="btn-scenario" type="button">开始场景演示</button>
+  </div>
+
+  <section class="kpi-row" id="kpis" aria-label="关键指标"></section>
+
+  <div class="layout">
+    <div class="col">
+
+      <section class="card" aria-labelledby="nodes-h">
+        <div class="card-head">
+          <div>
+            <h2 id="nodes-h">存储节点</h2>
+            <p>点亮 / 熄灭节点即切换在线状态。离线节点停止收发；它的副本会落后于集群，但数据不会丢。</p>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="nodes" id="nodes"></div>
+          <div class="legend-inline" aria-hidden="true">
+            <span><i class="swatch live"></i>存活值</span>
+            <span><i class="swatch tombstone"></i>墓碑</span>
+            <span><i class="swatch missing"></i>缺项</span>
+            <span><i class="swatch offline"></i>离线</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="matrix-h">
+        <div class="card-head">
+          <div>
+            <h2 id="matrix-h">副本矩阵与删除操作</h2>
+            <p>每行一个键，每列一个节点。只有被该键选中的 3 个副本格子有内容。键与值可在上方编辑后写入或删除。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn btn-sm" id="btn-fill-value" type="button" title="把所选键的当前值填入值输入框">取当前值</button>
+          </div>
+        </div>
+        <div class="card-body" style="padding-bottom:10px">
+          <div class="field-row">
+            <div class="field" style="flex:1.3 1 170px">
+              <label for="ops-key">键</label>
+              <input class="input mono" id="ops-key" list="known-keys" value="inventory:7003" autocomplete="off" spellcheck="false" />
+              <datalist id="known-keys"></datalist>
+            </div>
+            <div class="field" style="flex:1.6 1 190px">
+              <label for="ops-value">写入的值</label>
+              <input class="input" id="ops-value" value="37 件" autocomplete="off" />
+            </div>
+            <div class="field" style="flex:0 0 auto; justify-content:flex-end">
+              <label aria-hidden="true">&nbsp;</label>
+              <div style="display:flex; gap:6px">
+                <button class="btn btn-primary" id="btn-put" type="button">写入</button>
+                <button class="btn btn-danger" id="btn-delete" type="button">删除</button>
+              </div>
+            </div>
+          </div>
+          <p class="hint" id="ops-hint" style="margin:8px 0 0">删除会写入带版本的墓碑；失联副本收不到，它的副本会停在上一个值。</p>
+          <div class="confirm-bar" id="confirm-bar" hidden>
+            <span id="confirm-text"></span>
+            <button class="btn btn-sm btn-danger" id="confirm-yes" type="button">仍然执行</button>
+            <button class="btn btn-sm" id="confirm-no" type="button">取消</button>
+          </div>
+        </div>
+        <div class="card-body tight" style="border-top:1px solid var(--line)">
+          <div class="table-wrap">
+            <table class="matrix" id="matrix">
+              <thead><tr id="matrix-head"></tr></thead>
+              <tbody id="matrix-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+    </div>
+
+    <div class="col">
+
+      <section class="card" aria-labelledby="read-h">
+        <div class="card-head">
+          <div>
+            <h2 id="read-h">读取检查器</h2>
+            <p>同一个键，两种读法：问全部副本，或只问指定的那一个。离线副本不参与。</p>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="field-row">
+            <div class="field">
+              <label for="read-key">键</label>
+              <select class="select" id="read-key"></select>
+            </div>
+            <div class="field">
+              <label for="read-node">指定副本直读</label>
+              <select class="select" id="read-node"></select>
+            </div>
+          </div>
+          <div class="field-row" style="margin-top:9px">
+            <button class="btn btn-primary" id="btn-read-all" type="button">读全部副本</button>
+            <button class="btn" id="btn-read-one" type="button">直读所选副本</button>
+            <button class="btn" id="btn-repair-key" type="button">反熵修复此键</button>
+          </div>
+          <div id="readout"></div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="gc-h">
+        <div class="card-head">
+          <div>
+            <h2 id="gc-h">墓碑回收</h2>
+            <p>回收有两道门：所有副本确认此删除版本（安全），以及超过保留期（策略）。两道门都过才会删除墓碑。</p>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="gc-list" id="gc-list"></div>
+          <div class="gc-foot">
+            <button class="btn btn-primary" id="btn-sweep" type="button">运行安全回收</button>
+            <button class="btn btn-warn" id="btn-sweep-unsafe" type="button" title="演示反例：仅按时间回收，忽略副本确认">反例：仅按时间回收</button>
+            <button class="btn" id="btn-repair-all" type="button">反熵修复全部</button>
+          </div>
+          <div class="note" style="margin-top:11px">
+            <span aria-hidden="true">ⓘ</span>
+            <span><strong>时间不是确认。</strong>墓碑的年龄只说明“可以回收了”，不能说明“每个副本都知道了”。仍持有旧值或缺项的副本一旦丢了墓碑，归队后会把已删除的键读出来。</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="log-h">
+        <div class="card-head">
+          <div>
+            <h2 id="log-h">操作日志</h2>
+            <p>每次写入、删除、读取、修复和回收尝试都留痕，包含涉及的具体副本。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn btn-sm btn-ghost" id="btn-clear-log" type="button">清空</button>
+          </div>
+        </div>
+        <div class="card-body tight">
+          <div class="log" id="log" role="log" aria-live="polite" aria-relevant="additions"></div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+
+  <section class="card scenario-card" aria-labelledby="scenario-h" style="margin-top:16px">
+    <div class="card-head">
+      <div>
+        <h2 id="scenario-h">场景演示：节点离线 → 删除 → 提前清理 → 归队读取</h2>
+        <p>九步走完一遍：离线期间的删除只落到部分副本，提前清理会被拒绝；归队后的副本会暴露旧值或缺项，修复之后墓碑才能安全回收。点“开始场景演示”逐步推进，每一步都真实作用于上方的集群。</p>
+      </div>
+      <div class="head-actions">
+        <button class="btn btn-sm" id="btn-scenario-restart" type="button">从头演示</button>
+      </div>
+    </div>
+    <div class="card-body">
+      <div class="scenario-head" style="margin-bottom:4px">
+        <button class="btn btn-primary" id="btn-scenario-next" type="button">开始场景演示</button>
+        <span class="hint" id="scenario-progress">共 9 步 · 点“下一步”逐步推进</span>
+      </div>
+      <div class="steps" id="scenario-steps"></div>
+    </div>
+  </section>
+
+</div>
+
+<div class="toast-area" id="toasts" aria-live="polite"></div>
+
+<script type="module" src="./src/ui.js"></script>
+</body>
+</html>
